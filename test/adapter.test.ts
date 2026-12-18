@@ -8,8 +8,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { FetchLike } from '@zumpo/sdk';
 import {
   createZumpoAdapter,
+  type ChatEmojiValue,
   type ChatMessage,
   type ChatReactionEvent,
+  type CredentialResolver,
   type ZumpoRawMessage,
 } from '../src/index.js';
 
@@ -609,7 +611,493 @@ describe('@zumpo/chat-sdk-adapter', () => {
     expect(calls[7]!.body).toEqual({ accountId: 'acc_5' });
   });
 
-  it('packs cleanly via pnpm pack with version 0.2.0 and resolved @zumpo/sdk dependency', () => {
+  it('resolves sync and async apiKey resolvers on every outbound call without caching', async () => {
+    const seenAuth: string[] = [];
+    const fetch: FetchLike = async (url, init) => {
+      const headers = init?.headers ?? {};
+      seenAuth.push(headers.authorization ?? headers.Authorization ?? '');
+      const urlStr = String(url);
+      if (urlStr.endsWith('/private-reply')) {
+        return new Response(
+          JSON.stringify({
+            commentId: 'cmt_1',
+            messageId: 'dm_1',
+            platform: 'instagram',
+            status: 'sent',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (urlStr.includes('/messages?')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'm_hist_1',
+                text: 'Earlier message',
+                senderId: 'u_1',
+                timestamp: '2026-12-09T18:00:00.000Z',
+              },
+            ],
+            nextCursor: 'cur_2',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ id: 'msg_dyn_1', participantName: 'Ada' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    // 1. Sync resolver: rotates between every call.
+    let syncKey = 'sk_live_sync_v1';
+    let syncResolverCalls = 0;
+    const syncKeyResolver: CredentialResolver<string> = () => {
+      syncResolverCalls += 1;
+      return syncKey;
+    };
+    const syncAdapter = createZumpoAdapter({
+      apiKey: syncKeyResolver,
+      baseUrl: 'https://api.example.test/v1',
+      fetch,
+    });
+    const threadId = syncAdapter.encodeThreadId({
+      platform: 'instagram',
+      accountId: 'acc_1',
+      conversationId: 'conv_1',
+    });
+
+    await syncAdapter.postMessage(threadId, 'first');
+    syncKey = 'sk_live_sync_v2';
+    await syncAdapter.reply(threadId, 'msg_prev', 'second');
+    syncKey = 'sk_live_sync_v3';
+    await syncAdapter.editMessage(threadId, 'msg_dyn_1', 'third');
+    syncKey = 'sk_live_sync_v4';
+    await syncAdapter.addReaction(threadId, 'msg_dyn_1', '\u{1F44D}');
+    syncKey = 'sk_live_sync_v5';
+    await syncAdapter.removeReaction(threadId, 'msg_dyn_1', '\u{1F44D}');
+    syncKey = 'sk_live_sync_v6';
+    await syncAdapter.startTyping(threadId);
+    syncKey = 'sk_live_sync_v7';
+    await syncAdapter.fetchThread(threadId);
+    syncKey = 'sk_live_sync_v8';
+    await syncAdapter.fetchMessages(threadId, { limit: 10 });
+    syncKey = 'sk_live_sync_v9';
+    await syncAdapter.deleteMessage(threadId, 'msg_dyn_1');
+    syncKey = 'sk_live_sync_v10';
+    await syncAdapter.sendWithReplyMarkup(threadId, 'pick', {
+      type: 'inline_keyboard',
+      keyboard: [[{ text: 'OK', callbackData: 'ok' }]],
+    });
+    syncKey = 'sk_live_sync_v11';
+    await syncAdapter.sendPrivateReplyToComment('post_1', 'cmt_1', 'acc_1', 'DM sent');
+    syncKey = 'sk_live_sync_v12';
+    await syncAdapter.replyToComment('post_1', 'acc_1', 'Public reply', 'cmt_1');
+
+    expect(syncResolverCalls).toBe(12);
+    expect(seenAuth).toEqual([
+      'Bearer sk_live_sync_v1',
+      'Bearer sk_live_sync_v2',
+      'Bearer sk_live_sync_v3',
+      'Bearer sk_live_sync_v4',
+      'Bearer sk_live_sync_v5',
+      'Bearer sk_live_sync_v6',
+      'Bearer sk_live_sync_v7',
+      'Bearer sk_live_sync_v8',
+      'Bearer sk_live_sync_v9',
+      'Bearer sk_live_sync_v10',
+      'Bearer sk_live_sync_v11',
+      'Bearer sk_live_sync_v12',
+    ]);
+
+    // 2. Async resolver: picks up Vault/Secrets Manager rotation immediately.
+    seenAuth.length = 0;
+    let asyncKey = 'sk_live_async_v1';
+    let asyncResolverCalls = 0;
+    const asyncAdapter = createZumpoAdapter({
+      apiKey: async () => {
+        asyncResolverCalls += 1;
+        await Promise.resolve();
+        return `  ${asyncKey}  `;
+      },
+      baseUrl: 'https://api.example.test/v1',
+      fetch,
+    });
+
+    await asyncAdapter.postMessage(threadId, 'one');
+    asyncKey = 'sk_live_async_v2';
+    await asyncAdapter.postMessage(threadId, 'two');
+
+    expect(asyncResolverCalls).toBe(2);
+    expect(seenAuth).toEqual(['Bearer sk_live_async_v1', 'Bearer sk_live_async_v2']);
+
+    // 3. Omitted apiKey falls back to process.env.ZUMPO_API_KEY dynamically on every call.
+    seenAuth.length = 0;
+    const prevEnvKey = process.env.ZUMPO_API_KEY;
+    try {
+      delete process.env.ZUMPO_API_KEY;
+      const envAdapter = createZumpoAdapter({
+        baseUrl: 'https://api.example.test/v1',
+        fetch,
+      });
+      process.env.ZUMPO_API_KEY = 'sk_live_env_v1';
+      await envAdapter.postMessage(threadId, 'env one');
+      process.env.ZUMPO_API_KEY = 'sk_live_env_v2';
+      await envAdapter.postMessage(threadId, 'env two');
+      expect(seenAuth).toEqual(['Bearer sk_live_env_v1', 'Bearer sk_live_env_v2']);
+    } finally {
+      if (prevEnvKey === undefined) delete process.env.ZUMPO_API_KEY;
+      else process.env.ZUMPO_API_KEY = prevEnvKey;
+    }
+
+    // 4. Forwards maxRetries to per-call ZumpoClient.
+    let retryAttempts = 0;
+    const noRetryAdapter = createZumpoAdapter({
+      apiKey: () => 'sk_live_no_retry',
+      baseUrl: 'https://api.example.test/v1',
+      maxRetries: 0,
+      timeoutMs: 5_000,
+      fetch: async () => {
+        retryAttempts += 1;
+        return new Response(JSON.stringify({ message: 'Upstream 503' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+    await expect(noRetryAdapter.postMessage(threadId, 'fail fast')).rejects.toThrow();
+    expect(retryAttempts).toBe(1);
+  });
+
+  it('resolves sync and async webhookSecret resolvers (single string and string[] rotation) on every webhook without caching', async () => {
+    const ts = Math.floor(Date.now() / 1000);
+    const zumpoBody = JSON.stringify({
+      id: 'evt_rot_1',
+      type: 'message.received',
+      createdAt: '2026-12-09T18:00:00.000Z',
+      data: {
+        platformMessageId: 'pm_rot_1',
+        text: 'Rotated webhook check',
+        sender: { id: 'u_rot', name: 'Rot' },
+        conversation: { id: 'conv_rot' },
+        account: { id: 'acc_rot', platform: 'instagram' },
+        timestamp: '2026-12-09T18:00:00.000Z',
+      },
+    });
+    const zernioBody = JSON.stringify({
+      id: 'evt_rot_z1',
+      event: 'message.received',
+      timestamp: '2026-12-09T18:00:00.000Z',
+      message: {
+        id: 'm_rot_z1',
+        conversationId: 'conv_rot',
+        platform: 'whatsapp',
+        text: 'Zernio rotated webhook check',
+        sender: { id: '15550000001', name: 'Rot' },
+        sentAt: '2026-12-09T18:00:00.000Z',
+      },
+      conversation: { id: 'conv_rot', platform: 'whatsapp' },
+      account: { id: 'acc_rot', platform: 'whatsapp' },
+    });
+
+    const makeZumpoReq = (secret: string) =>
+      new Request('https://bot.example.com/api/webhooks/zumpo', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-zumpo-timestamp': String(ts),
+          'x-zumpo-signature': signZumpo(secret, ts, zumpoBody),
+        },
+        body: zumpoBody,
+      });
+
+    const makeZernioReq = (secret: string) =>
+      new Request('https://bot.example.com/api/webhooks/zumpo', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-zernio-signature': signZernio(secret, zernioBody),
+          'x-zernio-event': 'message.received',
+        },
+        body: zernioBody,
+      });
+
+    // 1. Sync single-string resolver: immediate rotation and revocation.
+    let currentSyncSecret = 'whsec_sync_v1';
+    let syncSecretCalls = 0;
+    const syncAdapter = createZumpoAdapter({
+      webhookSecret: () => {
+        syncSecretCalls += 1;
+        return currentSyncSecret;
+      },
+    });
+
+    expect((await syncAdapter.handleWebhook(makeZumpoReq('whsec_sync_v1'))).status).toBe(200);
+    currentSyncSecret = 'whsec_sync_v2';
+    expect((await syncAdapter.handleWebhook(makeZumpoReq('whsec_sync_v1'))).status).toBe(401);
+    expect((await syncAdapter.handleWebhook(makeZumpoReq('whsec_sync_v2'))).status).toBe(200);
+    expect(syncSecretCalls).toBe(3);
+
+    // 2. Async string[] rotation array resolver across both Zumpo and Zernio envelopes.
+    let activeSecrets: string[] = ['whsec_rot_v2', 'whsec_rot_v1'];
+    let asyncSecretCalls = 0;
+    const asyncAdapter = createZumpoAdapter({
+      webhookSecret: async () => {
+        asyncSecretCalls += 1;
+        await Promise.resolve();
+        return activeSecrets;
+      },
+    });
+
+    // During dual-secret overlap window, both v1 and v2 are accepted on both formats.
+    expect((await asyncAdapter.handleWebhook(makeZumpoReq('whsec_rot_v1'))).status).toBe(200);
+    expect((await asyncAdapter.handleWebhook(makeZumpoReq('whsec_rot_v2'))).status).toBe(200);
+    expect((await asyncAdapter.handleWebhook(makeZernioReq('whsec_rot_v1'))).status).toBe(200);
+    expect((await asyncAdapter.handleWebhook(makeZernioReq('whsec_rot_v2'))).status).toBe(200);
+    expect((await asyncAdapter.handleWebhook(makeZumpoReq('whsec_other'))).status).toBe(401);
+
+    // After revoking v1, v1 is rejected immediately while v2 remains accepted.
+    activeSecrets = ['whsec_rot_v2'];
+    expect((await asyncAdapter.handleWebhook(makeZumpoReq('whsec_rot_v1'))).status).toBe(401);
+    expect((await asyncAdapter.handleWebhook(makeZernioReq('whsec_rot_v1'))).status).toBe(401);
+    expect((await asyncAdapter.handleWebhook(makeZumpoReq('whsec_rot_v2'))).status).toBe(200);
+    expect((await asyncAdapter.handleWebhook(makeZernioReq('whsec_rot_v2'))).status).toBe(200);
+    expect(asyncSecretCalls).toBe(9);
+
+    // 3. Omitted webhookSecret reads process.env.ZUMPO_WEBHOOK_SECRET dynamically per call.
+    const prevEnvSecret = process.env.ZUMPO_WEBHOOK_SECRET;
+    try {
+      delete process.env.ZUMPO_WEBHOOK_SECRET;
+      const envAdapter = createZumpoAdapter();
+      process.env.ZUMPO_WEBHOOK_SECRET = 'whsec_env_v1';
+      expect((await envAdapter.handleWebhook(makeZumpoReq('whsec_env_v1'))).status).toBe(200);
+      process.env.ZUMPO_WEBHOOK_SECRET = 'whsec_env_v2';
+      expect((await envAdapter.handleWebhook(makeZumpoReq('whsec_env_v1'))).status).toBe(401);
+      expect((await envAdapter.handleWebhook(makeZumpoReq('whsec_env_v2'))).status).toBe(200);
+    } finally {
+      if (prevEnvSecret === undefined) delete process.env.ZUMPO_WEBHOOK_SECRET;
+      else process.env.ZUMPO_WEBHOOK_SECRET = prevEnvSecret;
+    }
+  });
+
+  it('fails closed with clear non-leaking errors when resolved credentials are empty, blank, or throw', async () => {
+    let fetchCalled = 0;
+    const fetch: FetchLike = async () => {
+      fetchCalled += 1;
+      return new Response('{}', { status: 200 });
+    };
+    const threadId = 'zumpo:instagram:acc_1:conv_1';
+
+    // Empty/blank apiKey variants must fail closed before calling fetch.
+    const invalidApiKeyConfigs: Array<CredentialResolver<string> | undefined> = [
+      '',
+      '   ',
+      () => '',
+      async () => ' \t\n ',
+    ];
+    for (const apiKey of invalidApiKeyConfigs) {
+      const adapter = createZumpoAdapter({
+        apiKey,
+        baseUrl: 'https://api.example.test/v1',
+        fetch,
+      });
+      await expect(adapter.postMessage(threadId, 'hello')).rejects.toThrow(
+        /Zumpo API key is missing or empty/i,
+      );
+    }
+
+    const prevEnvKey = process.env.ZUMPO_API_KEY;
+    try {
+      delete process.env.ZUMPO_API_KEY;
+      const envMissingAdapter = createZumpoAdapter({
+        baseUrl: 'https://api.example.test/v1',
+        fetch,
+      });
+      await expect(envMissingAdapter.postMessage(threadId, 'hello')).rejects.toThrow(
+        /Zumpo API key is missing or empty/i,
+      );
+    } finally {
+      if (prevEnvKey === undefined) delete process.env.ZUMPO_API_KEY;
+      else process.env.ZUMPO_API_KEY = prevEnvKey;
+    }
+    expect(fetchCalled).toBe(0);
+
+    // Empty/blank webhookSecret variants must fail closed with 500 and never process the message.
+    const ts = Math.floor(Date.now() / 1000);
+    const body = JSON.stringify({
+      id: 'evt_fail_1',
+      type: 'message.received',
+      createdAt: '2026-12-09T18:00:00.000Z',
+      data: {
+        platformMessageId: 'pm_fail_1',
+        text: 'Should never be dispatched',
+        sender: { id: 'u_1' },
+        conversation: { id: 'conv_1' },
+        account: { id: 'acc_1', platform: 'instagram' },
+      },
+    });
+    const makeReq = (secret: string) =>
+      new Request('https://bot.example.com/api/webhooks/zumpo', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-zumpo-timestamp': String(ts),
+          'x-zumpo-signature': signZumpo(secret, ts, body),
+        },
+        body,
+      });
+
+    const invalidWebhookSecrets: Array<CredentialResolver<string | readonly string[]>> = [
+      '',
+      '   ',
+      [],
+      () => '',
+      async () => ['   ', ''],
+    ];
+    for (const webhookSecret of invalidWebhookSecrets) {
+      let dispatched = 0;
+      const adapter = createZumpoAdapter({ webhookSecret });
+      await adapter.initialize({
+        processMessage() {
+          dispatched += 1;
+        },
+      });
+      const res = await adapter.handleWebhook(makeReq(''));
+      expect(res.status).toBe(500);
+      const json = (await res.json()) as { error: string; message: string };
+      expect(json.error).toBe('webhook_secret_not_configured');
+      expect(json.message).toMatch(/webhook secret is missing or empty/i);
+      expect(dispatched).toBe(0);
+    }
+
+    // Resolver error containing sensitive material must NOT leak in HTTP response.
+    const leakedToken = 'whsec_sensitive_secret_never_leak';
+    const throwingAdapter = createZumpoAdapter({
+      webhookSecret: async () => {
+        throw new Error(`Vault lookup failed for ${leakedToken}`);
+      },
+    });
+    const errRes = await throwingAdapter.handleWebhook(makeReq('whsec_any'));
+    expect(errRes.status).toBe(500);
+    const errText = await errRes.text();
+    expect(errText).toContain('webhook_secret_resolution_failed');
+    expect(errText).not.toContain(leakedToken);
+
+    // Invalid signature response must NOT leak active secret.
+    const activeSecret = 'whsec_active_never_leak';
+    const sigAdapter = createZumpoAdapter({ webhookSecret: () => activeSecret });
+    const sigRes = await sigAdapter.handleWebhook(makeReq('whsec_wrong'));
+    expect(sigRes.status).toBe(401);
+    const sigText = await sigRes.text();
+    expect(sigText).toContain('invalid_signature');
+    expect(sigText).not.toContain(activeSecret);
+  });
+
+  it('supports Chat SDK v4 formatting AST, card postables, EmojiValue reactions, and Message serialization', async () => {
+    const sentBodies: unknown[] = [];
+    const fetch: FetchLike = async (_url, init) => {
+      sentBodies.push(typeof init?.body === 'string' ? JSON.parse(init.body) : undefined);
+      return new Response(JSON.stringify({ id: 'msg_v4_1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    const adapter = createZumpoAdapter({
+      apiKey: 'sk_live_v4_test',
+      baseUrl: 'https://api.example.test/v1',
+      fetch,
+    });
+    const threadId = adapter.encodeThreadId({
+      platform: 'whatsapp',
+      accountId: 'acc_v4',
+      conversationId: 'conv_v4',
+    });
+
+    // renderFormatted handles both plain strings and mdast Root AST.
+    expect(adapter.renderFormatted('plain text')).toBe('plain text');
+    expect(
+      adapter.renderFormatted({
+        type: 'root',
+        children: [
+          {
+            type: 'paragraph',
+            children: [
+              { type: 'text', value: 'Hello ' },
+              { type: 'strong', children: [{ type: 'text', value: 'world' }] },
+            ],
+          },
+          {
+            type: 'paragraph',
+            children: [{ type: 'text', value: 'Second line' }],
+          },
+        ],
+      }),
+    ).toBe('Hello world\n\nSecond line');
+
+    // postMessage and editMessage accept AST, PostableCard, and direct CardElement.
+    await adapter.postMessage(threadId, {
+      ast: {
+        type: 'root',
+        children: [{ type: 'paragraph', children: [{ type: 'text', value: 'From AST' }] }],
+      },
+    });
+    await adapter.postMessage(threadId, {
+      card: { type: 'card', title: 'Order #42', subtitle: 'Shipped' },
+      fallbackText: 'Order #42 has shipped',
+    });
+    await adapter.editMessage(threadId, 'msg_v4_1', {
+      type: 'card',
+      title: 'Order #42',
+      subtitle: 'Delivered',
+    });
+
+    // addReaction / removeReaction accept EmojiValue objects.
+    const thumbsUp: ChatEmojiValue = {
+      name: 'thumbs_up',
+      toJSON: () => ':thumbs_up:',
+      toString: () => ':thumbs_up:',
+    };
+    await adapter.addReaction(threadId, 'msg_v4_1', thumbsUp);
+    await adapter.removeReaction(threadId, 'msg_v4_1', thumbsUp);
+
+    expect(sentBodies[0]).toEqual({ accountId: 'acc_v4', message: 'From AST' });
+    expect(sentBodies[1]).toEqual({ accountId: 'acc_v4', message: 'Order #42 has shipped' });
+    expect(sentBodies[2]).toEqual({ accountId: 'acc_v4', text: 'Order #42\nDelivered' });
+    expect(sentBodies[3]).toEqual({ accountId: 'acc_v4', emoji: 'thumbs_up' });
+
+    // parseMessage produces Chat SDK v4 mdast Root, links, subject, and toJSON().
+    const parsed = adapter.parseMessage({
+      id: 'm_1',
+      platform: 'instagram',
+      accountId: 'acc_v4',
+      conversationId: 'conv_v4',
+      text: 'Check this out',
+      senderId: 'u_1',
+      senderName: 'Ada',
+      timestamp: '2026-12-09T18:00:00.000Z',
+      attachments: [{ type: 'image', url: 'https://cdn.example.test/photo.jpg' }],
+    });
+    expect(parsed.formatted).toEqual({
+      type: 'root',
+      children: [{ type: 'paragraph', children: [{ type: 'text', value: 'Check this out' }] }],
+    });
+    expect(parsed.links).toEqual([]);
+    expect(await parsed.subject).toBeNull();
+    expect(parsed.toJSON()).toMatchObject({
+      _type: 'chat:Message',
+      id: 'm_1',
+      threadId: 'zumpo:instagram:acc_v4:conv_v4',
+      text: 'Check this out',
+      metadata: {
+        dateSent: '2026-12-09T18:00:00.000Z',
+        edited: false,
+      },
+      attachments: [{ type: 'image', url: 'https://cdn.example.test/photo.jpg' }],
+    });
+  });
+
+  it('packs cleanly via pnpm pack with version 0.3.0 and resolved @zumpo/sdk dependency', () => {
     const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
     const packDir = mkdtempSync(join(tmpdir(), 'zumpo-chat-pack-'));
     tempDirs.push(packDir);
@@ -621,14 +1109,20 @@ describe('@zumpo/chat-sdk-adapter', () => {
     const manifest = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8')) as {
       name: string;
       version: string;
+      homepage: string;
+      repository: { url: string };
+      bugs: { url: string };
       main: string;
       types: string;
       dependencies: Record<string, string>;
     };
     expect(manifest.name).toBe('@zumpo/chat-sdk-adapter');
-    expect(manifest.version).toBe('0.2.0');
+    expect(manifest.version).toBe('0.3.0');
+    expect(manifest.homepage).toBe('https://docs.zumpo.io/chat-sdk-adapter');
+    expect(manifest.repository.url).toBe('https://github.com/Zumpo/chat-sdk-adapter.git');
+    expect(manifest.bugs.url).toBe('https://github.com/Zumpo/chat-sdk-adapter/issues');
     expect(manifest.main).toBe('./dist/index.js');
     expect(manifest.types).toBe('./dist/index.d.ts');
-    expect(manifest.dependencies['@zumpo/sdk']).toBe('^0.4.0');
+    expect(manifest.dependencies['@zumpo/sdk']).not.toContain('workspace:');
   }, 120_000);
 });

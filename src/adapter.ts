@@ -8,15 +8,23 @@ import {
 } from '@zumpo/sdk';
 import type {
   ChatAuthor,
+  ChatCardLike,
+  ChatEmojiInput,
   ChatFetchMessagesOptions,
   ChatFetchMessagesResult,
+  ChatFormattedNode,
+  ChatFormattedRoot,
   ChatInstanceLike,
   ChatMessage,
   ChatPostableMessage,
   ChatRawMessageResult,
   ChatReactionEvent,
+  ChatSerializedMessage,
   ChatThreadInfo,
+  ChatTypingOptions,
   ChatWebhookOptions,
+  CredentialResolver,
+  ZumpoAttachmentType,
   ZumpoInstagramProfile,
   ZumpoInteractiveType,
   ZumpoMessageAttachment,
@@ -32,16 +40,26 @@ import type {
 } from './types.js';
 
 export interface ZumpoAdapterOptions {
-  /** Zumpo API key (`sk_...`). Defaults to `process.env.ZUMPO_API_KEY`. */
-  readonly apiKey?: string;
-  /** Webhook signing secret. Defaults to `process.env.ZUMPO_WEBHOOK_SECRET`. */
-  readonly webhookSecret?: string;
+  /**
+   * Zumpo API key (`sk_...`) or a sync/async resolver invoked on every outbound
+   * API call without caching. Defaults to reading `process.env.ZUMPO_API_KEY`
+   * dynamically on each call.
+   */
+  readonly apiKey?: CredentialResolver<string>;
+  /**
+   * Webhook signing secret, rotation array of active secrets, or a sync/async
+   * resolver invoked on every `handleWebhook()` call without caching. Defaults
+   * to reading `process.env.ZUMPO_WEBHOOK_SECRET` dynamically on each call.
+   */
+  readonly webhookSecret?: CredentialResolver<string | readonly string[]>;
   /** Bot display name for Chat SDK. Defaults to `'zumpo-bot'`. */
   readonly userName?: string;
   /** API base URL override. Defaults to `https://api.zumpo.io/v1`. */
   readonly baseUrl?: string;
-  /** Mode override (`live` | `test`). */
-  readonly mode?: 'live' | 'test';
+  /** Max automatic retries for transient 429/5xx/network errors. Passed to `ZumpoClient`. */
+  readonly maxRetries?: number;
+  /** Per-attempt request timeout in milliseconds. Passed to `ZumpoClient`. */
+  readonly timeoutMs?: number;
   /** Accepted webhook signature format. Defaults to `'auto'` (`x-zumpo-signature` or `x-zernio-signature`). */
   readonly signatureFormat?: 'auto' | 'zumpo' | 'zernio';
   /** Replay tolerance window in seconds for canonical `x-zumpo-timestamp`. Defaults to 300s. */
@@ -66,9 +84,103 @@ const INTERACTIVE_TYPES: ReadonlySet<string> = new Set<ZumpoInteractiveType>([
   'nfm_reply',
 ]);
 
+const ATTACHMENT_TYPES: ReadonlySet<string> = new Set<ZumpoAttachmentType>([
+  'image',
+  'file',
+  'video',
+  'audio',
+]);
+
+const BLOCK_MDAST_TYPES: ReadonlySet<string> = new Set([
+  'root',
+  'blockquote',
+  'list',
+]);
+
+function normalizeAttachmentType(raw: string | undefined): ZumpoAttachmentType {
+  if (raw && ATTACHMENT_TYPES.has(raw)) {
+    return raw as ZumpoAttachmentType;
+  }
+  return 'file';
+}
+
+function renderMdastNode(node: unknown): string {
+  if (typeof node === 'string') return node;
+  if (!isRecord(node)) return '';
+  const type = typeof node.type === 'string' ? node.type : '';
+  if (type === 'break') return '\n';
+  if (
+    (type === 'text' || type === 'inlineCode' || type === 'code' || type === 'html') &&
+    typeof node.value === 'string'
+  ) {
+    return node.value;
+  }
+  if (Array.isArray(node.children)) {
+    const rendered = node.children.map((child) => renderMdastNode(child)).filter((part) => part.length > 0);
+    if (BLOCK_MDAST_TYPES.has(type)) {
+      return rendered.join('\n\n');
+    }
+    if (type === 'listItem') {
+      return rendered.join('\n');
+    }
+    const joined = rendered.join('');
+    if (type === 'link' && joined === '' && typeof node.url === 'string') {
+      return node.url;
+    }
+    return joined;
+  }
+  if (typeof node.value === 'string') return node.value;
+  return '';
+}
+
+function renderCardFallback(card: ChatCardLike): string {
+  const parts: string[] = [];
+  if (typeof card.title === 'string' && card.title.length > 0) parts.push(card.title);
+  if (typeof card.subtitle === 'string' && card.subtitle.length > 0) parts.push(card.subtitle);
+  if (Array.isArray(card.children)) {
+    for (const child of card.children) {
+      if (typeof child === 'string' && child.length > 0) {
+        parts.push(child);
+      } else if (isRecord(child)) {
+        const content = readString(child, 'content', 'text', 'label', 'title');
+        if (content) parts.push(content);
+        else if (Array.isArray(child.children)) {
+          const nested = renderCardFallback(child as unknown as ChatCardLike);
+          if (nested.length > 0) parts.push(nested);
+        }
+      }
+    }
+  }
+  return parts.join('\n');
+}
+
 function extractText(message: ChatPostableMessage): string {
   if (typeof message === 'string') return message;
-  return message.text ?? message.markdown ?? message.raw ?? '';
+  if ('text' in message && typeof message.text === 'string') return message.text;
+  if ('markdown' in message && typeof message.markdown === 'string') return message.markdown;
+  if ('raw' in message && typeof message.raw === 'string') return message.raw;
+  if ('ast' in message && message.ast !== undefined) return renderMdastNode(message.ast);
+  if ('fallbackText' in message && typeof message.fallbackText === 'string') {
+    return message.fallbackText;
+  }
+  if ('card' in message && message.card !== undefined) {
+    return renderCardFallback(message.card);
+  }
+  if ('type' in message && typeof message.type === 'string') {
+    return renderCardFallback(message);
+  }
+  return '';
+}
+
+function resolveEmoji(emoji: ChatEmojiInput): string {
+  return typeof emoji === 'string' ? emoji : emoji.name;
+}
+
+class WebhookSecretConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WebhookSecretConfigError';
+  }
 }
 
 function headersToRecord(headers: Headers): Record<string, string> {
@@ -122,7 +234,7 @@ function parseAttachments(raw: unknown): ZumpoMessageAttachment[] {
   const out: ZumpoMessageAttachment[] = [];
   for (const item of raw) {
     if (!isRecord(item)) continue;
-    const type = readString(item, 'type') ?? 'file';
+    const type = normalizeAttachmentType(readString(item, 'type'));
     const url = readString(item, 'url');
     const mimeType = readString(item, 'mimeType', 'mime_type');
     const name = readString(item, 'name', 'filename');
@@ -493,6 +605,7 @@ function extractReactionEvent(
     threadId: adapter.encodeThreadId({ platform, accountId, conversationId }),
     messageId,
     emoji,
+    rawEmoji: emoji,
     added,
     user,
     raw: payload,
@@ -514,26 +627,106 @@ function extractOutboundMessageId(raw: unknown, conversationId: string): string 
 export class ZumpoChatAdapter {
   readonly name = 'zumpo';
   readonly userName: string;
-  private readonly client: ZumpoClient;
-  private readonly webhookSecret: string;
+  private readonly apiKeySource: CredentialResolver<string> | undefined;
+  private readonly webhookSecretSource:
+    | CredentialResolver<string | readonly string[]>
+    | undefined;
+  private readonly baseUrl: string | undefined;
+  private readonly maxRetries: number | undefined;
+  private readonly timeoutMs: number | undefined;
+  private readonly fetchImpl: FetchLike | undefined;
   private readonly signatureFormat: 'auto' | 'zumpo' | 'zernio';
   private readonly toleranceSeconds: number | undefined;
   private readonly onComment: ZumpoAdapterOptions['onComment'];
   private chat: ChatInstanceLike | undefined;
 
   constructor(options: ZumpoAdapterOptions = {}) {
-    const env = typeof process !== 'undefined' && process.env ? process.env : {};
     this.userName = options.userName ?? 'zumpo-bot';
-    this.webhookSecret = (options.webhookSecret ?? env.ZUMPO_WEBHOOK_SECRET ?? '').trim();
+    // Credentials are stored as raw sources and resolved on EVERY call so
+    // rotating secrets in env, Secrets Manager, Vault, or Vercel Connect takes
+    // effect immediately without stale token caching.
+    this.apiKeySource = options.apiKey;
+    this.webhookSecretSource = options.webhookSecret;
+    this.baseUrl = options.baseUrl;
+    this.maxRetries = options.maxRetries;
+    this.timeoutMs = options.timeoutMs;
+    this.fetchImpl = options.fetch;
     this.signatureFormat = options.signatureFormat ?? 'auto';
     this.toleranceSeconds = options.toleranceSeconds;
     this.onComment = options.onComment;
-    this.client = new ZumpoClient({
-      ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
-      ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
-      ...(options.mode !== undefined ? { mode: options.mode } : {}),
-      ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+  }
+
+  private async resolveApiKey(): Promise<string> {
+    let raw: unknown;
+    if (this.apiKeySource === undefined) {
+      raw =
+        typeof process !== 'undefined' && process.env
+          ? process.env.ZUMPO_API_KEY
+          : undefined;
+    } else if (typeof this.apiKeySource === 'function') {
+      raw = await this.apiKeySource();
+    } else {
+      raw = this.apiKeySource;
+    }
+
+    if (typeof raw !== 'string' || raw.trim() === '') {
+      throw new Error(
+        'Zumpo API key is missing or empty. Provide a non-empty apiKey or set ZUMPO_API_KEY.',
+      );
+    }
+    return raw.trim();
+  }
+
+  private async createClient(): Promise<ZumpoClient> {
+    const apiKey = await this.resolveApiKey();
+    return new ZumpoClient({
+      apiKey,
+      ...(this.baseUrl !== undefined ? { baseUrl: this.baseUrl } : {}),
+      ...(this.maxRetries !== undefined ? { maxRetries: this.maxRetries } : {}),
+      ...(this.timeoutMs !== undefined ? { timeoutMs: this.timeoutMs } : {}),
+      ...(this.fetchImpl !== undefined ? { fetch: this.fetchImpl } : {}),
     });
+  }
+
+  private async resolveWebhookSecrets(): Promise<string[]> {
+    let raw: unknown;
+    if (this.webhookSecretSource === undefined) {
+      raw =
+        typeof process !== 'undefined' && process.env
+          ? process.env.ZUMPO_WEBHOOK_SECRET
+          : undefined;
+    } else if (typeof this.webhookSecretSource === 'function') {
+      raw = await this.webhookSecretSource();
+    } else {
+      raw = this.webhookSecretSource;
+    }
+
+    if (raw === undefined || raw === null) {
+      throw new WebhookSecretConfigError(
+        'Zumpo webhook secret is missing or empty. Provide a non-empty webhookSecret or set ZUMPO_WEBHOOK_SECRET.',
+      );
+    }
+
+    const candidates = Array.isArray(raw) ? raw : [raw];
+    const secrets: string[] = [];
+    for (const candidate of candidates) {
+      if (typeof candidate !== 'string') {
+        throw new WebhookSecretConfigError(
+          'Zumpo webhook secret must resolve to a non-empty string or array of strings.',
+        );
+      }
+      const trimmed = candidate.trim();
+      if (trimmed !== '') {
+        secrets.push(trimmed);
+      }
+    }
+
+    if (secrets.length === 0) {
+      throw new WebhookSecretConfigError(
+        'Zumpo webhook secret is missing or empty. Provide a non-empty webhookSecret or set ZUMPO_WEBHOOK_SECRET.',
+      );
+    }
+    return secrets;
   }
 
   async initialize(chat: ChatInstanceLike): Promise<void> {
@@ -568,12 +761,13 @@ export class ZumpoChatAdapter {
     return `${THREAD_PREFIX}:${encodeURIComponent(decoded.platform)}:${encodeURIComponent(decoded.accountId)}`;
   }
 
-  isDM(): boolean {
+  isDM(_threadId?: string): boolean {
     return true;
   }
 
-  renderFormatted(content: string): string {
-    return content;
+  renderFormatted(content: ChatFormattedNode | string): string {
+    if (typeof content === 'string') return content;
+    return renderMdastNode(content);
   }
 
   parseMessage(raw: ZumpoRawMessage): ChatMessage<ZumpoRawMessage> {
@@ -590,26 +784,93 @@ export class ZumpoChatAdapter {
       isBot: isMe,
       isMe,
     };
-    const dateSent = new Date(raw.timestamp);
+    const parsedDate = new Date(raw.timestamp);
+    const dateSent = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+    const edited = raw.edited === true;
+    const formatted: ChatFormattedRoot =
+      raw.text.length > 0
+        ? {
+            type: 'root',
+            children: [
+              {
+                type: 'paragraph',
+                children: [{ type: 'text', value: raw.text }],
+              },
+            ],
+          }
+        : { type: 'root', children: [] };
+    const attachments: ZumpoMessageAttachment[] = (raw.attachments ?? []).map((att) => ({
+      type: normalizeAttachmentType(att.type),
+      ...(att.url !== undefined ? { url: att.url } : {}),
+      ...(att.mimeType !== undefined ? { mimeType: att.mimeType } : {}),
+      ...(att.name !== undefined ? { name: att.name } : {}),
+    }));
+
     return {
       id: raw.id,
       threadId,
       text: raw.text,
-      formatted: raw.text,
+      formatted,
       author,
       metadata: {
-        dateSent: Number.isNaN(dateSent.getTime()) ? new Date() : dateSent,
-        edited: raw.edited === true,
+        dateSent,
+        edited,
       },
-      attachments: raw.attachments ?? [],
+      attachments,
+      links: [],
+      subject: Promise.resolve(null),
       raw,
+      toJSON(): ChatSerializedMessage {
+        return {
+          _type: 'chat:Message',
+          id: raw.id,
+          threadId,
+          text: raw.text,
+          formatted,
+          raw,
+          author: {
+            userId: author.userId,
+            userName: author.userName,
+            fullName: author.fullName,
+            isBot: author.isBot,
+            isMe: author.isMe,
+          },
+          metadata: {
+            dateSent: dateSent.toISOString(),
+            edited,
+          },
+          attachments: attachments.map((att) => ({
+            type: att.type,
+            ...(att.url !== undefined ? { url: att.url } : {}),
+            ...(att.name !== undefined ? { name: att.name } : {}),
+            ...(att.mimeType !== undefined ? { mimeType: att.mimeType } : {}),
+          })),
+        };
+      },
     };
   }
 
   async handleWebhook(request: Request, options?: ChatWebhookOptions): Promise<Response> {
-    if (this.webhookSecret === '') {
+    let secrets: string[];
+    try {
+      secrets = await this.resolveWebhookSecrets();
+    } catch (err) {
+      if (err instanceof WebhookSecretConfigError) {
+        return new Response(
+          JSON.stringify({
+            error: 'webhook_secret_not_configured',
+            message: err.message,
+          }),
+          { status: 500, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      // Never echo resolver error messages in HTTP responses: callers may wrap
+      // secret values or vault paths inside thrown errors.
       return new Response(
-        JSON.stringify({ error: 'webhook_secret_not_configured' }),
+        JSON.stringify({
+          error: 'webhook_secret_resolution_failed',
+          message: 'Failed to resolve Zumpo webhook secret.',
+        }),
         { status: 500, headers: { 'content-type': 'application/json' } },
       );
     }
@@ -628,14 +889,26 @@ export class ZumpoChatAdapter {
         this.signatureFormat === 'zumpo' ||
         (this.signatureFormat === 'auto' && hasZumpoSig)
       ) {
-        const verified = constructWebhookEvent({
-          rawBody,
-          headers,
-          secret: this.webhookSecret,
-          ...(this.toleranceSeconds !== undefined
-            ? { toleranceSeconds: this.toleranceSeconds }
-            : {}),
-        });
+        let verified: ReturnType<typeof constructWebhookEvent> | undefined;
+        let lastError: unknown;
+        for (const secret of secrets) {
+          try {
+            verified = constructWebhookEvent({
+              rawBody,
+              headers,
+              secret,
+              ...(this.toleranceSeconds !== undefined
+                ? { toleranceSeconds: this.toleranceSeconds }
+                : {}),
+            });
+            break;
+          } catch (err) {
+            lastError = err;
+          }
+        }
+        if (verified === undefined) {
+          throw lastError ?? new ZumpoSignatureError('Invalid X-Zumpo-Signature header.');
+        }
         eventType = verified.type;
         payload = verified.data;
       } else if (
@@ -643,7 +916,8 @@ export class ZumpoChatAdapter {
         (this.signatureFormat === 'auto' && hasZernioSig)
       ) {
         const sig = headers['x-zernio-signature'] ?? '';
-        if (!verifyHexHmac(this.webhookSecret, rawBody, sig)) {
+        const matched = secrets.some((secret) => verifyHexHmac(secret, rawBody, sig));
+        if (!matched) {
           throw new ZumpoSignatureError('Invalid X-Zernio-Signature header.');
         }
         const parsed = JSON.parse(rawBody) as Record<string, unknown>;
@@ -709,7 +983,8 @@ export class ZumpoChatAdapter {
   ): Promise<ChatRawMessageResult> {
     const { accountId, conversationId } = this.decodeThreadId(threadId);
     const text = extractText(message);
-    const raw = await this.client.inbox.sendInboxMessage<Record<string, unknown>>({
+    const client = await this.createClient();
+    const raw = await client.inbox.sendInboxMessage<Record<string, unknown>>({
       path: { conversationId },
       body: { accountId, message: text },
     });
@@ -724,7 +999,8 @@ export class ZumpoChatAdapter {
   ): Promise<ChatRawMessageResult> {
     const { accountId, conversationId } = this.decodeThreadId(threadId);
     const text = extractText(message);
-    const raw = await this.client.inbox.sendInboxMessage<Record<string, unknown>>({
+    const client = await this.createClient();
+    const raw = await client.inbox.sendInboxMessage<Record<string, unknown>>({
       path: { conversationId },
       body: {
         accountId,
@@ -760,7 +1036,8 @@ export class ZumpoChatAdapter {
       },
       ...(extra?.replyTo !== undefined ? { replyTo: extra.replyTo } : {}),
     };
-    const raw = await this.client.inbox.sendInboxMessage<Record<string, unknown>>({
+    const client = await this.createClient();
+    const raw = await client.inbox.sendInboxMessage<Record<string, unknown>>({
       path: { conversationId },
       body,
     });
@@ -800,7 +1077,8 @@ export class ZumpoChatAdapter {
           }
         : {}),
     };
-    return this.client.inbox.sendPrivateReplyToComment<ZumpoPrivateReplyResult>({
+    const client = await this.createClient();
+    return client.inbox.sendPrivateReplyToComment<ZumpoPrivateReplyResult>({
       path: { postId, commentId },
       body,
     });
@@ -813,7 +1091,8 @@ export class ZumpoChatAdapter {
     commentId?: string,
   ): Promise<Record<string, unknown>> {
     const text = extractText(message);
-    return this.client.inbox.replyToInboxPost<Record<string, unknown>>({
+    const client = await this.createClient();
+    return client.inbox.replyToInboxPost<Record<string, unknown>>({
       path: { postId },
       body: {
         accountId,
@@ -830,7 +1109,8 @@ export class ZumpoChatAdapter {
   ): Promise<ChatRawMessageResult> {
     const { accountId, conversationId } = this.decodeThreadId(threadId);
     const text = extractText(message);
-    const raw = await this.client.inbox.editInboxMessage<Record<string, unknown>>({
+    const client = await this.createClient();
+    const raw = await client.inbox.editInboxMessage<Record<string, unknown>>({
       path: { conversationId, messageId },
       body: { accountId, text },
     });
@@ -839,31 +1119,47 @@ export class ZumpoChatAdapter {
 
   async deleteMessage(threadId: string, messageId: string): Promise<void> {
     const { accountId, conversationId } = this.decodeThreadId(threadId);
-    await this.client.inbox.deleteInboxMessage({
+    const client = await this.createClient();
+    await client.inbox.deleteInboxMessage({
       path: { conversationId, messageId },
       query: { accountId },
     });
   }
 
-  async addReaction(threadId: string, messageId: string, emoji: string): Promise<void> {
+  async addReaction(
+    threadId: string,
+    messageId: string,
+    emoji: ChatEmojiInput,
+  ): Promise<void> {
     const { accountId, conversationId } = this.decodeThreadId(threadId);
-    await this.client.inbox.addMessageReaction({
+    const client = await this.createClient();
+    await client.inbox.addMessageReaction({
       path: { conversationId, messageId },
-      body: { accountId, emoji },
+      body: { accountId, emoji: resolveEmoji(emoji) },
     });
   }
 
-  async removeReaction(threadId: string, messageId: string): Promise<void> {
+  async removeReaction(
+    threadId: string,
+    messageId: string,
+    _emoji?: ChatEmojiInput,
+  ): Promise<void> {
     const { accountId, conversationId } = this.decodeThreadId(threadId);
-    await this.client.inbox.removeMessageReaction({
+    const client = await this.createClient();
+    await client.inbox.removeMessageReaction({
       path: { conversationId, messageId },
       query: { accountId },
     });
   }
 
-  async startTyping(threadId: string): Promise<void> {
+  async startTyping(
+    threadId: string,
+    _status?: string,
+    _options?: ChatTypingOptions,
+  ): Promise<void> {
     const { accountId, conversationId } = this.decodeThreadId(threadId);
-    await this.client.inbox.sendTypingIndicator({
+    const client = await this.createClient();
+    await client.inbox.sendTypingIndicator({
       path: { conversationId },
       body: { accountId },
     });
@@ -871,7 +1167,8 @@ export class ZumpoChatAdapter {
 
   async fetchThread(threadId: string): Promise<ChatThreadInfo> {
     const { accountId, conversationId, platform } = this.decodeThreadId(threadId);
-    const raw = await this.client.inbox.getInboxConversation<Record<string, unknown>>({
+    const client = await this.createClient();
+    const raw = await client.inbox.getInboxConversation<Record<string, unknown>>({
       path: { conversationId },
       query: { accountId },
     });
@@ -896,7 +1193,8 @@ export class ZumpoChatAdapter {
     options: ChatFetchMessagesOptions = {},
   ): Promise<ChatFetchMessagesResult<ZumpoRawMessage>> {
     const { accountId, conversationId, platform } = this.decodeThreadId(threadId);
-    const raw = await this.client.inbox.getInboxConversationMessages<{
+    const client = await this.createClient();
+    const raw = await client.inbox.getInboxConversationMessages<{
       data?: Record<string, unknown>[];
       messages?: Record<string, unknown>[];
       nextCursor?: string | null;

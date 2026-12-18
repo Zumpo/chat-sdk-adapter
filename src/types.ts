@@ -1,14 +1,22 @@
+/**
+ * A static credential value or a sync/async resolver function invoked on every
+ * operation without caching.
+ */
+export type CredentialResolver<T = string> = T | (() => T | Promise<T>);
+
 export interface ZumpoThreadId {
   readonly platform: string;
   readonly accountId: string;
   readonly conversationId: string;
 }
 
+export type ZumpoAttachmentType = 'image' | 'file' | 'video' | 'audio';
+
 export interface ZumpoMessageAttachment {
-  readonly type: string;
-  readonly url?: string;
-  readonly mimeType?: string;
-  readonly name?: string;
+  type: ZumpoAttachmentType;
+  url?: string;
+  mimeType?: string;
+  name?: string;
 }
 
 export interface ZumpoReferral {
@@ -126,25 +134,92 @@ export interface ZumpoRawMessage {
 }
 
 export interface ChatAuthor {
-  readonly userId: string;
-  readonly userName: string;
-  readonly fullName: string;
-  readonly isBot: boolean;
-  readonly isMe: boolean;
+  userId: string;
+  userName: string;
+  fullName: string;
+  isBot: boolean | 'unknown';
+  isMe: boolean;
+}
+
+export interface ChatFormattedTextNode {
+  type: 'text';
+  value: string;
+}
+
+export interface ChatFormattedParagraphNode {
+  type: 'paragraph';
+  children: ChatFormattedTextNode[];
+}
+
+export interface ChatFormattedRoot {
+  type: 'root';
+  children: ChatFormattedParagraphNode[];
+}
+
+export interface ChatFormattedNode {
+  readonly type?: string;
+  readonly value?: string;
+  readonly url?: string;
+  readonly children?: readonly unknown[];
+}
+
+export interface ChatCardLike {
+  readonly type: string;
+  readonly title?: string;
+  readonly subtitle?: string;
+  readonly children?: readonly unknown[];
+}
+
+export interface ChatLinkPreview {
+  url: string;
+  title?: string;
+  description?: string;
+  imageUrl?: string;
+  siteName?: string;
+}
+
+export interface ChatSerializedMessage {
+  _type: 'chat:Message';
+  id: string;
+  threadId: string;
+  text: string;
+  formatted: ChatFormattedRoot;
+  raw: unknown;
+  author: {
+    userId: string;
+    userName: string;
+    fullName: string;
+    isBot: boolean | 'unknown';
+    isMe: boolean;
+  };
+  metadata: {
+    dateSent: string;
+    edited: boolean;
+    editedAt?: string;
+  };
+  attachments: Array<{
+    type: ZumpoAttachmentType;
+    url?: string;
+    name?: string;
+    mimeType?: string;
+  }>;
 }
 
 export interface ChatMessage<TRaw = ZumpoRawMessage> {
   readonly id: string;
   readonly threadId: string;
-  readonly text: string;
-  readonly formatted: string;
-  readonly author: ChatAuthor;
-  readonly metadata: {
-    readonly dateSent: Date;
-    readonly edited: boolean;
+  text: string;
+  formatted: ChatFormattedRoot;
+  author: ChatAuthor;
+  metadata: {
+    dateSent: Date;
+    edited: boolean;
   };
-  readonly attachments: readonly ZumpoMessageAttachment[];
-  readonly raw: TRaw;
+  attachments: ZumpoMessageAttachment[];
+  links: ChatLinkPreview[];
+  readonly subject: Promise<null>;
+  raw: TRaw;
+  toJSON(): ChatSerializedMessage;
 }
 
 export type ChatPostableMessage =
@@ -153,12 +228,33 @@ export type ChatPostableMessage =
       readonly raw?: string;
       readonly markdown?: string;
       readonly text?: string;
-    };
+    }
+  | {
+      readonly ast: ChatFormattedNode;
+    }
+  | {
+      readonly card: ChatCardLike;
+      readonly fallbackText?: string;
+    }
+  | ChatCardLike;
+
+export interface ChatEmojiValue {
+  readonly name: string;
+  toJSON(): string;
+  toString(): string;
+}
+
+export type ChatEmojiInput = string | ChatEmojiValue;
+
+export interface ChatTypingOptions {
+  readonly initiatorUserId?: string;
+  readonly messageId?: string;
+}
 
 export interface ChatRawMessageResult<TRaw = unknown> {
-  readonly id: string;
-  readonly threadId: string;
-  readonly raw: TRaw;
+  id: string;
+  threadId: string;
+  raw: TRaw;
 }
 
 export interface ChatWebhookOptions {
@@ -172,23 +268,24 @@ export interface ChatFetchMessagesOptions {
 }
 
 export interface ChatFetchMessagesResult<TRaw = ZumpoRawMessage> {
-  readonly messages: ChatMessage<TRaw>[];
-  readonly nextCursor?: string;
+  messages: ChatMessage<TRaw>[];
+  nextCursor?: string;
 }
 
 export interface ChatThreadInfo {
-  readonly id: string;
-  readonly channelId: string;
-  readonly channelName?: string;
-  readonly isDM: boolean;
-  readonly metadata: Record<string, unknown>;
+  id: string;
+  channelId: string;
+  channelName?: string;
+  isDM: boolean;
+  metadata: Record<string, unknown>;
 }
 
 export interface ChatReactionEvent {
-  readonly adapter: unknown;
+  readonly adapter?: unknown;
   readonly threadId: string;
   readonly messageId: string;
-  readonly emoji: string;
+  readonly emoji: ChatEmojiInput;
+  readonly rawEmoji: string;
   readonly added: boolean;
   readonly user: ChatAuthor;
   readonly raw: unknown;

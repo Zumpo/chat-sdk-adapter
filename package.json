@@ -1,10 +1,10 @@
 {
   "name": "@zumpo/chat-sdk-adapter",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
-  "description": "Official Zumpo adapter for Vercel Chat SDK - build chatbots across Instagram, Facebook, Twitter/X, Telegram, WhatsApp, Bluesky, Reddit, LinkedIn, and Threads through a single integration",
+  "description": "Official zumpo adapter for Chat SDK — build chatbots across Instagram, Facebook, Twitter/X, Telegram, WhatsApp, Bluesky, Reddit, LinkedIn and Threads through a single integration",
   "license": "MIT",
-  "homepage": "https://zumpo.io/alternatives/manychat",
+  "homepage": "https://docs.zumpo.io/chat-sdk-adapter",
   "repository": {
     "type": "git",
     "url": "https://github.com/Zumpo/chat-sdk-adapter.git"
@@ -24,9 +24,7 @@
     "whatsapp",
     "twitter",
     "bluesky",
-    "reddit",
-    "linkedin",
-    "threads"
+    "reddit"
   ],
   "engines": {
     "node": ">=22"
