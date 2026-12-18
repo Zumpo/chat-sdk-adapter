@@ -1,0 +1,78 @@
+{
+  "name": "@zumpo/chat-sdk-adapter",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "Official Zumpo adapter for Vercel Chat SDK - build chatbots across Instagram, Facebook, Twitter/X, Telegram, WhatsApp, Bluesky, Reddit, LinkedIn, and Threads through a single integration",
+  "license": "MIT",
+  "homepage": "https://zumpo.io/alternatives/manychat",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Zumpo/chat-sdk-adapter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Zumpo/chat-sdk-adapter/issues"
+  },
+  "keywords": [
+    "chat-sdk",
+    "chat-adapter",
+    "zumpo",
+    "social-media",
+    "chatbot",
+    "instagram",
+    "facebook",
+    "telegram",
+    "whatsapp",
+    "twitter",
+    "bluesky",
+    "reddit",
+    "linkedin",
+    "threads"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./package.json": "./package.json"
+    },
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts"
+  },
+  "dependencies": {
+    "@zumpo/sdk": "^0.4.0"
+  },
+  "peerDependencies": {
+    "chat": ">=4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "chat": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "22.20.1",
+    "typescript": "5.9.3",
+    "vitest": "2.1.9"
+  },
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "pnpm run clean && tsc -p tsconfig.build.json",
+    "prepack": "pnpm run build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  }
+}
